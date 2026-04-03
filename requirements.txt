@@ -1,0 +1,5 @@
+mineru[all]
+kokoro>=0.9.4
+soundfile
+gradio>=5.0
+numpy
