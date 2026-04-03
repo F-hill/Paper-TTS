@@ -15,11 +15,26 @@ from pathlib import Path
 import gradio as gr
 import numpy as np
 import soundfile as sf
+import torch
+
+# MPS fallback for ops not yet implemented on Metal
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("paper_tts")
 
 SAMPLE_RATE = 24_000
+
+def _get_device() -> str:
+    """Pick the best available accelerator: MPS (Apple Silicon) > CUDA > CPU."""
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+DEVICE = _get_device()
+log.info("Using device: %s", DEVICE)
 
 VOICES = {
     "Heart (Female, American)": "af_heart",
@@ -137,11 +152,11 @@ _pipelines: dict = {}
 
 
 def _get_pipeline(lang_code: str):
-    """Lazy-load and cache a KPipeline per language."""
+    """Lazy-load and cache a KPipeline per language on the best device."""
     if lang_code not in _pipelines:
         from kokoro import KPipeline
-        log.info("Loading Kokoro pipeline for lang_code=%s", lang_code)
-        _pipelines[lang_code] = KPipeline(lang_code=lang_code)
+        log.info("Loading Kokoro pipeline for lang_code=%s on %s", lang_code, DEVICE)
+        _pipelines[lang_code] = KPipeline(lang_code=lang_code, device=DEVICE)
     return _pipelines[lang_code]
 
 
@@ -156,9 +171,10 @@ def synthesize_speech(
     pipeline = _get_pipeline(lang_code)
 
     chunks: list[np.ndarray] = []
-    for _gs, _ps, audio in pipeline(text, voice=voice, speed=speed, split_pattern=r"\n+"):
-        if audio is not None:
-            chunks.append(audio)
+    with torch.inference_mode():
+        for _gs, _ps, audio in pipeline(text, voice=voice, speed=speed, split_pattern=r"\n+"):
+            if audio is not None:
+                chunks.append(audio)
 
     if not chunks:
         raise RuntimeError("Kokoro produced no audio.")
@@ -168,6 +184,10 @@ def synthesize_speech(
         fd, output_path = tempfile.mkstemp(suffix=".wav", prefix="paper_tts_")
         os.close(fd)
     sf.write(output_path, full_audio, SAMPLE_RATE)
+
+    # Free GPU memory after synthesis
+    if DEVICE == "mps":
+        torch.mps.empty_cache()
 
     duration = len(full_audio) / SAMPLE_RATE
     log.info("Generated %.1fs of audio -> %s", duration, output_path)
